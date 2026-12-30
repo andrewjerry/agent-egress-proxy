@@ -5,7 +5,7 @@ export interface NetworkPolicy {
   denyAll: boolean;
   /** Allow loopback targets (localhost, 127.0.0.0/8, ::1). Defaults to false. */
   allowLocalhost?: boolean;
-  /** Allow cloud metadata, link-local, unspecified, and loopback targets (for tests/dev only). Defaults to false. */
+  /** Allow RFC 1918, CGNAT, ULA, NAT64, 6to4, cloud metadata, link-local, unspecified, and loopback targets (tests/dev only). Defaults to false. */
   allowPrivateNetworks?: boolean;
 }
 
@@ -50,7 +50,58 @@ function stripPortAndBrackets(raw: string): string {
 }
 
 /**
+ * Parse a POSIX inet_aton-style IPv4 literal (decimal, hex 0x..., octal 0...,
+ * or 1-4 part shorthand like 127.1 or 2852039166) into canonical dotted-quad form.
+ * Returns null if the input is not a valid IPv4 numeric literal.
+ */
+function parseCanonicalIpv4(input: string): string | null {
+  const parts = input.split(".");
+  if (parts.length < 1 || parts.length > 4) return null;
+
+  const values: number[] = [];
+  for (const part of parts) {
+    if (!part) return null;
+    let num: number;
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) {
+      num = Number.parseInt(part, 16);
+    } else if (/^0[0-7]+$/.test(part)) {
+      num = Number.parseInt(part, 8);
+    } else if (/^(?:0|[1-9]\d*)$/.test(part)) {
+      num = Number.parseInt(part, 10);
+    } else {
+      return null;
+    }
+    if (!Number.isSafeInteger(num) || num < 0) return null;
+    values.push(num);
+  }
+
+  let ip: number;
+  if (values.length === 1) {
+    if (values[0]! > 0xffffffff) return null;
+    ip = values[0]!;
+  } else if (values.length === 2) {
+    if (values[0]! > 0xff || values[1]! > 0xffffff) return null;
+    ip = (values[0]! << 24) | values[1]!;
+  } else if (values.length === 3) {
+    if (values[0]! > 0xff || values[1]! > 0xff || values[2]! > 0xffff) return null;
+    ip = (values[0]! << 24) | (values[1]! << 16) | values[2]!;
+  } else {
+    if (values.some((v) => v > 0xff)) return null;
+    ip = (values[0]! << 24) | (values[1]! << 16) | (values[2]! << 8) | values[3]!;
+  }
+
+  const unsigned = ip >>> 0;
+  return [
+    (unsigned >>> 24) & 0xff,
+    (unsigned >>> 16) & 0xff,
+    (unsigned >>> 8) & 0xff,
+    unsigned & 0xff,
+  ].join(".");
+}
+
+/**
  * Normalize a hostname or CONNECT target into a lowercase host without port, brackets, or trailing dots.
+ * Non-canonical IPv4 literals (decimal, hex, octal, shorthand) are canonicalized to dotted-quad form.
  * Returns null if the input contains unsafe characters or is structurally invalid.
  */
 export function normalizeHostname(raw: string): string | null {
@@ -74,7 +125,25 @@ export function normalizeHostname(raw: string): string | null {
     return null;
   }
 
+  const canonicalIpv4 = parseCanonicalIpv4(withoutTrailingDots);
+  if (canonicalIpv4) {
+    return canonicalIpv4;
+  }
+
   return withoutTrailingDots;
+}
+
+function parseIpv4Octets(address: string): [number, number, number, number] | null {
+  const parts = address.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    octets.push(num);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
 function expandIpv6(address: string): number[] | null {
@@ -121,19 +190,6 @@ function expandIpv6(address: string): number[] | null {
   if (missing < 0) return null;
 
   return [...left, ...new Array<number>(missing).fill(0), ...right];
-}
-
-function parseIpv4Octets(address: string): [number, number, number, number] | null {
-  const parts = address.split(".");
-  if (parts.length !== 4) return null;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const num = Number(part);
-    if (num < 0 || num > 255) return null;
-    octets.push(num);
-  }
-  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
 /**
@@ -205,6 +261,46 @@ function isUnspecifiedOrLinkLocal(host: string): boolean {
   return false;
 }
 
+function isPrivateOrSpecialIp(host: string): boolean {
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) {
+    const octets = parseIpv4Octets(host);
+    if (!octets) return false;
+    const [a, b] = octets;
+    if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    return false;
+  }
+  if (ipVersion === 6) {
+    const groups = expandIpv6(host);
+    if (!groups) return false;
+    // IPv6 ULA: fc00::/7
+    if ((groups[0]! & 0xfe00) === 0xfc00) return true;
+    // NAT64 well-known prefix: 64:ff9b::/96
+    if (
+      groups[0] === 0x0064 &&
+      groups[1] === 0xff9b &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0
+    ) {
+      return true;
+    }
+    // NAT64 local-use prefix: 64:ff9b:1::/48
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) {
+      return true;
+    }
+    // 6to4: 2002::/16
+    if (groups[0] === 0x2002) return true;
+    const mapped = extractMappedIpv4(host);
+    if (mapped) return isPrivateOrSpecialIp(mapped);
+  }
+  return false;
+}
+
 function isLoopbackTarget(host: string): boolean {
   if (host === "localhost" || host.endsWith(".localhost")) {
     return true;
@@ -254,12 +350,57 @@ function matchesDomain(pattern: string, domain: string): boolean {
 }
 
 /**
+ * Validate a resolved IP address against the SSRF and private-network blocklist.
+ * Used after DNS resolution to prevent DNS rebinding to internal addresses.
+ */
+export function checkResolvedIp(policy: NetworkPolicy, ip: string): PolicyDecision {
+  const normalizedIp = normalizeHostname(ip);
+  if (!normalizedIp || isIP(normalizedIp) === 0) {
+    return { allowed: false, reason: `invalid resolved IP '${ip}'` };
+  }
+
+  const allowPrivateNetworks = policy.allowPrivateNetworks === true;
+  const allowLocalhost = policy.allowLocalhost === true;
+
+  if (!allowPrivateNetworks) {
+    if (isMetadataTarget(normalizedIp)) {
+      return { allowed: false, reason: `cloud metadata target blocked: ${normalizedIp}` };
+    }
+    if (isUnspecifiedOrLinkLocal(normalizedIp)) {
+      return {
+        allowed: false,
+        reason: `link-local or unspecified address blocked: ${normalizedIp}`,
+      };
+    }
+    if (isPrivateOrSpecialIp(normalizedIp)) {
+      return {
+        allowed: false,
+        reason: `private or internal network address blocked: ${normalizedIp}`,
+      };
+    }
+  }
+
+  if (isLoopbackTarget(normalizedIp)) {
+    if (!allowLocalhost && !allowPrivateNetworks) {
+      return {
+        allowed: false,
+        reason: `loopback target blocked (allowLocalhost is false): ${normalizedIp}`,
+      };
+    }
+  }
+
+  return { allowed: true, reason: `resolved IP allowed: ${normalizedIp}` };
+}
+
+/**
  * Check if a domain or host:port target is allowed by the network policy.
  *
  * Security invariants:
  * - Malformed hostnames (embedded '@', whitespace, control chars) are always rejected.
- * - Cloud metadata, link-local, and unspecified addresses are blocked even when
- *   denyAll is false or wildcards are present, unless allowPrivateNetworks is true.
+ * - Non-canonical IPv4 literals (decimal, hex, octal, shorthand) are canonicalized before checks.
+ * - Cloud metadata, link-local, unspecified, RFC 1918, CGNAT, ULA, NAT64, 6to4, and IPv4-mapped
+ *   IPv6 addresses are blocked even when denyAll is false or wildcards are present, unless
+ *   allowPrivateNetworks is true.
  * - Loopback addresses are blocked by default unless allowLocalhost or allowPrivateNetworks is true.
  * - Trailing dots on FQDNs are stripped before matching.
  */
@@ -280,6 +421,12 @@ export function checkDomain(policy: NetworkPolicy, domain: string): PolicyDecisi
       return {
         allowed: false,
         reason: `link-local or unspecified address blocked: ${normalizedDomain}`,
+      };
+    }
+    if (isPrivateOrSpecialIp(normalizedDomain)) {
+      return {
+        allowed: false,
+        reason: `private or internal network address blocked: ${normalizedDomain}`,
       };
     }
   }

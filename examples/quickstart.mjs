@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import {
+  buildCredentialAad,
   createCredentialInjector,
   createJsonStdoutSink,
   createProxyServer,
@@ -34,7 +35,7 @@ const proxy = createProxyServer({
       {
         service: "demo-upstream",
         domain: "127.0.0.1",
-        encryptedToken: encryptToken(demoSecret, keyHex),
+        encryptedToken: encryptToken(demoSecret, keyHex, buildCredentialAad("demo-upstream", "127.0.0.1")),
         tokenType: "Bearer",
       },
     ],

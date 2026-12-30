@@ -3,7 +3,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import { connect as netConnect } from "node:net";
 import { randomBytes } from "node:crypto";
 import { createProxyServer } from "../server.js";
-import { createCredentialInjector, encryptToken } from "../credentials.js";
+import { buildCredentialAad, createCredentialInjector, encryptToken } from "../credentials.js";
 import type { NetworkPolicy } from "../policy.js";
 import type { AuditSink, ProxyAuditEvent } from "../audit.js";
 
@@ -100,13 +100,21 @@ describe("createProxyServer", () => {
         {
           service: "mock-loopback",
           domain: "127.0.0.1",
-          encryptedToken: encryptToken(injectedSecret, testKey),
+          encryptedToken: encryptToken(
+            injectedSecret,
+            testKey,
+            buildCredentialAad("mock-loopback", "127.0.0.1"),
+          ),
           tokenType: "Bearer",
         },
         {
           service: "example-api",
           domain: "api.example.com",
-          encryptedToken: encryptToken("unused-in-loopback-test", testKey),
+          encryptedToken: encryptToken(
+            "unused-in-loopback-test",
+            testKey,
+            buildCredentialAad("example-api", "api.example.com"),
+          ),
           tokenType: "Bearer",
         },
       ],
@@ -266,6 +274,47 @@ describe("createProxyServer", () => {
       expect(await sendRawConnect(strictProxyPort, "api.example.com@evil.test:443")).toContain(
         "400 Bad Request",
       );
+    });
+
+    it("blocks non-canonical IPv4 literals and DNS rebinding to private/IMDS IPs", async () => {
+      for (const target of [
+        "http://2852039166/latest/meta-data/",
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://127.1/",
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${strictProxyPort}/_proxy/${target}`);
+        expect(res.status).toBe(403);
+      }
+
+      const rebindingProxy = createProxyServer({
+        policy: { allowedDomains: ["api.example.com"], denyAll: true },
+        credentialInjector: createCredentialInjector([]),
+        auditSink,
+        lookupHost: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "169.254.169.254", family: 4 },
+        ],
+      });
+
+      let rebindingPort = 0;
+      await new Promise<void>((resolve) => {
+        rebindingProxy.listen(0, "127.0.0.1", () => {
+          const addr = rebindingProxy.address();
+          if (addr && typeof addr === "object") rebindingPort = addr.port;
+          resolve();
+        });
+      });
+
+      try {
+        const res = await fetch(`http://127.0.0.1:${rebindingPort}/_proxy/http://api.example.com/data`);
+        expect(res.status).toBe(403);
+        expect(await res.text()).toContain("blocked address");
+
+        const connectResp = await sendRawConnect(rebindingPort, "api.example.com:443");
+        expect(connectResp).toContain("403 Forbidden");
+      } finally {
+        await new Promise<void>((resolve) => rebindingProxy.close(() => resolve()));
+      }
     });
   });
 });

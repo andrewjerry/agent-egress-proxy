@@ -49,12 +49,24 @@ function parseHexKey(keyHex: string): Buffer {
 }
 
 /**
- * Encrypt a plaintext token into packed base64 (12-byte IV + 16-byte GCM authTag + ciphertext).
+ * Build canonical AES-256-GCM AAD binding a credential ciphertext to its service and domain.
  */
-export function encryptToken(plaintext: string, keyHex: string): string {
+export function buildCredentialAad(service: string, domain: string): string {
+  const normalizedDomain = normalizeHostname(domain) ?? domain.toLowerCase();
+  return JSON.stringify([service, normalizedDomain]);
+}
+
+/**
+ * Encrypt a plaintext token into packed base64 (12-byte IV + 16-byte GCM authTag + ciphertext).
+ * Pass `aad` (e.g. `buildCredentialAad(service, domain)`) to bind the ciphertext to its service and domain.
+ */
+export function encryptToken(plaintext: string, keyHex: string, aad?: string | Buffer): string {
   const key = parseHexKey(keyHex);
   const iv = randomBytes(IV_LENGTH);
   const cipher = createCipheriv(ALGORITHM, key, iv);
+  if (aad !== undefined) {
+    cipher.setAAD(typeof aad === "string" ? Buffer.from(aad, "utf8") : aad);
+  }
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return Buffer.concat([iv, authTag, encrypted]).toString("base64");
@@ -62,9 +74,9 @@ export function encryptToken(plaintext: string, keyHex: string): string {
 
 /**
  * Decrypt a token from packed base64 (12-byte IV + 16-byte GCM authTag + ciphertext).
- * Throws if the payload is truncated, malformed, or fails GCM authentication.
+ * Throws if the payload is truncated, malformed, or fails GCM authentication (including AAD mismatch).
  */
-function decryptToken(packed: string, key: Buffer): string {
+export function decryptToken(packed: string, key: Buffer, aad?: string | Buffer): string {
   const buf = Buffer.from(packed, "base64");
   if (buf.length < IV_LENGTH + TAG_LENGTH) {
     throw new Error("Encrypted token payload is truncated or malformed");
@@ -75,6 +87,9 @@ function decryptToken(packed: string, key: Buffer): string {
   const ciphertext = buf.subarray(IV_LENGTH + TAG_LENGTH);
 
   const decipher = createDecipheriv(ALGORITHM, key, iv);
+  if (aad !== undefined) {
+    decipher.setAAD(typeof aad === "string" ? Buffer.from(aad, "utf8") : aad);
+  }
   decipher.setAuthTag(authTag);
 
   const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
@@ -88,6 +103,7 @@ function formatHeaderValue(token: string, tokenType: TokenType): string {
 /**
  * Create an in-memory, domain-scoped credential injector.
  * Credentials are decrypted/resolved once at startup and never exposed to the caller on disk.
+ * Encrypted tokens are verified with canonical AAD binding `[service, normalizedDomain]`.
  *
  * @param credentials - Domain-scoped credential definitions (AES-256-GCM encrypted or env-var ref)
  * @param encryptionKey - 64-char hex encryption key (falls back to EGRESS_PROXY_ENCRYPTION_KEY)
@@ -120,7 +136,8 @@ export function createCredentialInjector(
 
     let token: string;
     if ("encryptedToken" in cred) {
-      token = decryptToken(cred.encryptedToken, key!);
+      const aad = buildCredentialAad(cred.service, normalizedDomain);
+      token = decryptToken(cred.encryptedToken, key!, aad);
     } else {
       const envValue = process.env[cred.envVar];
       if (!envValue) {

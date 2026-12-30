@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { randomBytes } from "node:crypto";
 import {
+  buildCredentialAad,
   createCredentialInjector,
   encryptToken,
   type ServiceCredential,
@@ -22,7 +23,11 @@ describe("createCredentialInjector", () => {
       {
         service: "alpha",
         domain: "api.example.com",
-        encryptedToken: encryptToken(secretA, testKey),
+        encryptedToken: encryptToken(
+          secretA,
+          testKey,
+          buildCredentialAad("alpha", "api.example.com"),
+        ),
         tokenType: "Bearer",
       },
       {
@@ -80,6 +85,41 @@ describe("createCredentialInjector", () => {
     }
   });
 
+  it("fails closed when ciphertext is swapped to a different service or domain (AAD mismatch)", () => {
+    const alphaCiphertext = encryptToken(
+      secretA,
+      testKey,
+      buildCredentialAad("alpha", "api.example.com"),
+    );
+
+    const swappedDomain: ServiceCredential[] = [
+      {
+        service: "alpha",
+        domain: "evil.example.com",
+        encryptedToken: alphaCiphertext,
+      },
+    ];
+    expect(() => createCredentialInjector(swappedDomain, testKey)).toThrow();
+
+    const swappedService: ServiceCredential[] = [
+      {
+        service: "other-service",
+        domain: "api.example.com",
+        encryptedToken: alphaCiphertext,
+      },
+    ];
+    expect(() => createCredentialInjector(swappedService, testKey)).toThrow();
+
+    const missingAad: ServiceCredential[] = [
+      {
+        service: "alpha",
+        domain: "api.example.com",
+        encryptedToken: encryptToken(secretA, testKey),
+      },
+    ];
+    expect(() => createCredentialInjector(missingAad, testKey)).toThrow();
+  });
+
   it("fails closed on truncated or tampered ciphertext", () => {
     const truncated: ServiceCredential[] = [
       {
@@ -90,7 +130,11 @@ describe("createCredentialInjector", () => {
     ];
     expect(() => createCredentialInjector(truncated, testKey)).toThrow("truncated");
 
-    const valid = encryptToken(secretA, testKey);
+    const valid = encryptToken(
+      secretA,
+      testKey,
+      buildCredentialAad("tampered", "api.example.com"),
+    );
     const buf = Buffer.from(valid, "base64");
     buf[buf.length - 1] = buf[buf.length - 1]! ^ 0xff;
     const tampered: ServiceCredential[] = [

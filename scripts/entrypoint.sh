@@ -11,51 +11,59 @@ set -euo pipefail
 # free to forward allowed requests.
 #
 # Environment variables:
-#   AGENT_USER     User running the untrusted agent process (default: agent)
-#   PROXY_UID      UID running the egress proxy sidecar (default: 0)
-#   PROXY_PORT     Loopback port where the proxy listens (default: 8443)
-#   ENABLE_HIDEPID Remount /proc with hidepid=2 when supported (default: true)
+#   AGENT_USER                  User running the untrusted agent process (default: agent)
+#   PROXY_UID                   Numeric UID running the egress proxy sidecar (default: 10001)
+#   PROXY_PORT                  Loopback port where the proxy listens (default: 8443)
+#   ENABLE_HIDEPID              Remount /proc with hidepid=2 when supported (default: true)
+#   ALLOW_INSECURE_NO_IPTABLES  Set to 1 to skip failing when iptables/ip6tables fails (dev only)
 # ─────────────────────────────────────────────────────────────
 
 AGENT_USER="${AGENT_USER:-agent}"
-PROXY_UID="${PROXY_UID:-0}"
+PROXY_UID="${PROXY_UID:-10001}"
 PROXY_PORT="${PROXY_PORT:-8443}"
 ENABLE_HIDEPID="${ENABLE_HIDEPID:-true}"
+ALLOW_INSECURE_NO_IPTABLES="${ALLOW_INSECURE_NO_IPTABLES:-0}"
+
+if ! [[ "$PROXY_UID" =~ ^[0-9]+$ ]]; then
+  echo "[entrypoint] ERROR: PROXY_UID must be a numeric UID, got '${PROXY_UID}'" >&2
+  exit 1
+fi
 
 echo "[entrypoint] Setting up network isolation for user '${AGENT_USER}' (proxy UID ${PROXY_UID}, port ${PROXY_PORT})..."
 
 AGENT_UID="$(id -u "$AGENT_USER")"
-IPTABLES_OK=true
 
-# Allow loopback so the agent can reach the local egress proxy on 127.0.0.1:${PROXY_PORT}.
-iptables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || IPTABLES_OK=false
-
-if [ "$IPTABLES_OK" = true ]; then
-  # Allow established/related packets so active proxy connections can receive responses.
+apply_ipv4_rules() {
+  if ! command -v iptables >/dev/null 2>&1; then
+    return 1
+  fi
+  iptables -A OUTPUT -o lo -j ACCEPT
   iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
     || iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-
-  # Allow DNS (UDP and TCP 53) for PROXY_UID only.
-  # Blocking direct agent DNS prevents DNS tunneling and blind exfiltration.
   iptables -A OUTPUT -p udp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT
   iptables -A OUTPUT -p tcp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT
-
-  # Block all direct outbound connections from AGENT_USER.
   iptables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -j REJECT --reject-with icmp-port-unreachable
+}
 
-  # Mirror the IPv4 rules for IPv6 so the agent cannot bypass isolation over IPv6.
-  if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
-    ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
-      || ip6tables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-    ip6tables -A OUTPUT -p udp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT 2>/dev/null || true
-    ip6tables -A OUTPUT -p tcp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT 2>/dev/null || true
-    ip6tables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || true
+apply_ipv6_rules() {
+  if ! command -v ip6tables >/dev/null 2>&1; then
+    return 1
   fi
+  ip6tables -A OUTPUT -o lo -j ACCEPT
+  ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+    || ip6tables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+  ip6tables -A OUTPUT -p udp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT
+  ip6tables -A OUTPUT -p tcp --dport 53 -m owner --uid-owner "$PROXY_UID" -j ACCEPT
+  ip6tables -A OUTPUT -m owner --uid-owner "$AGENT_UID" -j REJECT --reject-with icmp6-port-unreachable
+}
 
-  echo "[entrypoint] Network isolation active — agent UID ${AGENT_UID} direct egress blocked (IPv4 + IPv6)"
+if apply_ipv4_rules && apply_ipv6_rules; then
+  echo "[entrypoint] Network isolation active (agent UID ${AGENT_UID} direct egress blocked on IPv4 and IPv6)"
+elif [ "$ALLOW_INSECURE_NO_IPTABLES" = "1" ]; then
+  echo "[entrypoint] WARNING: ALLOW_INSECURE_NO_IPTABLES=1 set; continuing without full iptables/ip6tables isolation" >&2
 else
-  echo "[entrypoint] WARNING: iptables unavailable — relying on application-level egress proxy enforcement"
+  echo "[entrypoint] ERROR: failed to apply IPv4 iptables and/or IPv6 ip6tables rules (set ALLOW_INSECURE_NO_IPTABLES=1 only for local dev)" >&2
+  exit 1
 fi
 
 # Hide other users' processes on shared kernels when permitted.

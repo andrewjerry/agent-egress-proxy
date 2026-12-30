@@ -1,12 +1,15 @@
 export { createProxyServer, type ProxyServerOptions } from "./server.js";
 export {
   checkDomain,
+  checkResolvedIp,
   normalizeHostname,
   type NetworkPolicy,
   type PolicyDecision,
 } from "./policy.js";
 export {
+  buildCredentialAad,
   createCredentialInjector,
+  decryptToken,
   encryptToken,
   type CredentialInjector,
   type EncryptedServiceCredential,

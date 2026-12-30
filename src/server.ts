@@ -1,3 +1,4 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import {
   createServer,
   request as httpRequest,
@@ -5,16 +6,28 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { request as httpsRequest } from "node:https";
-import { connect as netConnect, type Socket } from "node:net";
-import { checkDomain, normalizeHostname, type NetworkPolicy } from "./policy.js";
+import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from "node:https";
+import { connect as netConnect, isIP, type Socket } from "node:net";
+import {
+  checkDomain,
+  checkResolvedIp,
+  normalizeHostname,
+  type NetworkPolicy,
+} from "./policy.js";
 import type { CredentialInjector } from "./credentials.js";
 import type { AuditSink } from "./audit.js";
+
+export type HostLookupFn = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<Array<{ address: string; family: number }>>;
 
 export interface ProxyServerOptions {
   policy: NetworkPolicy;
   credentialInjector: CredentialInjector;
   auditSink: AuditSink;
+  /** Optional DNS lookup override (defaults to node:dns/promises lookup). */
+  lookupHost?: HostLookupFn;
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -45,6 +58,59 @@ function buildForwardHeaders(req: IncomingMessage, targetHost: string): Record<s
   }
   headers["host"] = targetHost;
   return headers;
+}
+
+type ResolveResult =
+  | { ok: true; address: string; family: 4 | 6 }
+  | { ok: false; status: 403 | 502; reason: string };
+
+/**
+ * Resolve a hostname once before connecting and validate EVERY returned IP
+ * against the SSRF/private-network blocklist to prevent DNS rebinding.
+ */
+async function resolveAndValidateHost(
+  policy: NetworkPolicy,
+  host: string,
+  lookupHost: HostLookupFn = dnsLookup,
+): Promise<ResolveResult> {
+  const ipVersion = isIP(host);
+  if (ipVersion === 4 || ipVersion === 6) {
+    const decision = checkResolvedIp(policy, host);
+    if (!decision.allowed) {
+      return { ok: false, status: 403, reason: decision.reason };
+    }
+    return { ok: true, address: host, family: ipVersion };
+  }
+
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await lookupHost(host, { all: true, verbatim: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 502, reason: `DNS resolution failed for '${host}': ${message}` };
+  }
+
+  if (addresses.length === 0) {
+    return { ok: false, status: 502, reason: `DNS resolution returned no addresses for '${host}'` };
+  }
+
+  for (const entry of addresses) {
+    const decision = checkResolvedIp(policy, entry.address);
+    if (!decision.allowed) {
+      return {
+        ok: false,
+        status: 403,
+        reason: `DNS resolved '${host}' to blocked address: ${decision.reason}`,
+      };
+    }
+  }
+
+  const preferred = addresses.find((entry) => entry.family === 4) ?? addresses[0]!;
+  return {
+    ok: true,
+    address: preferred.address,
+    family: preferred.family === 6 ? 6 : 4,
+  };
 }
 
 interface ParsedConnectTarget {
@@ -101,12 +167,12 @@ function writeSocketResponse(socket: Socket, statusLine: string, body: string): 
   socket.end();
 }
 
-function handleConnect(
+async function handleConnect(
   options: ProxyServerOptions,
   req: IncomingMessage,
   clientSocket: Socket,
   head: Buffer,
-): void {
+): Promise<void> {
   const target = req.url ?? "";
   const startTime = Date.now();
   const parsed = parseConnectTarget(target);
@@ -143,27 +209,51 @@ function handleConnect(
     return;
   }
 
-  const serverSocket = netConnect(parsed.port, parsed.host, () => {
-    if (!clientSocket.writable || clientSocket.destroyed) {
-      serverSocket.destroy();
-      return;
-    }
-    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length > 0) {
-      serverSocket.write(head);
-    }
-    serverSocket.pipe(clientSocket);
-    clientSocket.pipe(serverSocket);
-
+  const resolved = await resolveAndValidateHost(options.policy, parsed.host, options.lookupHost);
+  if (!resolved.ok) {
+    const statusLine =
+      resolved.status === 403 ? "HTTP/1.1 403 Forbidden" : "HTTP/1.1 502 Bad Gateway";
+    writeSocketResponse(clientSocket, statusLine, `Blocked by egress policy: ${resolved.reason}\r\n`);
     emitAudit(options.auditSink, {
       url: `https://${target}`,
       method: "CONNECT",
       domain: parsed.host,
-      allowed: true,
+      allowed: false,
       durationMs: Date.now() - startTime,
-      reason: decision.reason,
+      reason: resolved.reason,
     });
-  });
+    return;
+  }
+
+  if (!clientSocket.writable || clientSocket.destroyed) {
+    return;
+  }
+
+  // Connect directly to the validated IP to prevent DNS rebinding.
+  const serverSocket = netConnect(
+    { port: parsed.port, host: resolved.address, family: resolved.family },
+    () => {
+      if (!clientSocket.writable || clientSocket.destroyed) {
+        serverSocket.destroy();
+        return;
+      }
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length > 0) {
+        serverSocket.write(head);
+      }
+      serverSocket.pipe(clientSocket);
+      clientSocket.pipe(serverSocket);
+
+      emitAudit(options.auditSink, {
+        url: `https://${target}`,
+        method: "CONNECT",
+        domain: parsed.host,
+        allowed: true,
+        durationMs: Date.now() - startTime,
+        reason: decision.reason,
+      });
+    },
+  );
 
   serverSocket.on("error", (err) => {
     writeSocketResponse(clientSocket, "HTTP/1.1 502 Bad Gateway", `Tunnel error: ${err.message}\r\n`);
@@ -190,11 +280,49 @@ function parseProxyUrl(rawUrl: string): URL | null {
   }
 }
 
-function handleProxyEndpoint(
+function sendPinnedRequest(
+  parsed: URL,
+  resolved: { address: string; family: 4 | 6 },
+  normalizedHost: string,
+  method: string | undefined,
+  headers: Record<string, string>,
+  onResponse: (proxyRes: IncomingMessage) => void,
+) {
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  const path = `${parsed.pathname}${parsed.search}`;
+
+  if (parsed.protocol === "https:") {
+    const httpsOptions: HttpsRequestOptions = {
+      hostname: resolved.address,
+      family: resolved.family,
+      port,
+      path,
+      method,
+      headers,
+      // Preserve TLS SNI for the original hostname when connecting to the pinned IP.
+      servername: isIP(normalizedHost) === 0 ? normalizedHost : undefined,
+    };
+    return httpsRequest(httpsOptions, onResponse);
+  }
+
+  return httpRequest(
+    {
+      hostname: resolved.address,
+      family: resolved.family,
+      port,
+      path,
+      method,
+      headers,
+    },
+    onResponse,
+  );
+}
+
+async function handleProxyEndpoint(
   options: ProxyServerOptions,
   req: IncomingMessage,
   res: ServerResponse,
-): void {
+): Promise<void> {
   const targetUrl = (req.url ?? "").slice("/_proxy/".length);
   const parsed = parseProxyUrl(targetUrl);
 
@@ -222,6 +350,25 @@ function handleProxyEndpoint(
     return;
   }
 
+  const resolved = await resolveAndValidateHost(
+    options.policy,
+    normalizedHost,
+    options.lookupHost,
+  );
+  if (!resolved.ok) {
+    res.writeHead(resolved.status, { "Content-Type": "text/plain" });
+    res.end(`Blocked by egress policy: ${resolved.reason}`);
+    emitAudit(options.auditSink, {
+      url: targetUrl,
+      method: req.method ?? "GET",
+      domain: normalizedHost,
+      allowed: false,
+      durationMs: Date.now() - startTime,
+      reason: resolved.reason,
+    });
+    return;
+  }
+
   const headers = buildForwardHeaders(req, parsed.host);
 
   // Late-bound credential injection only on exact domain match when caller didn't supply the header.
@@ -234,29 +381,21 @@ function handleProxyEndpoint(
 
   // Node's http.request/https.request never auto-follow redirects, ensuring
   // injected credentials cannot leak across a 3xx redirect to another domain.
-  const requestFn = parsed.protocol === "https:" ? httpsRequest : httpRequest;
-  const proxyReq = requestFn(
-    targetUrl,
-    {
-      method: req.method,
-      headers,
-    },
-    (proxyRes) => {
-      res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-      proxyRes.pipe(res);
+  const proxyReq = sendPinnedRequest(parsed, resolved, normalizedHost, req.method, headers, (proxyRes) => {
+    res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+    proxyRes.pipe(res);
 
-      emitAudit(options.auditSink, {
-        url: targetUrl,
-        method: req.method ?? "GET",
-        domain: normalizedHost,
-        allowed: true,
-        status: proxyRes.statusCode,
-        durationMs: Date.now() - startTime,
-        service: serviceName,
-        reason: decision.reason,
-      });
-    },
-  );
+    emitAudit(options.auditSink, {
+      url: targetUrl,
+      method: req.method ?? "GET",
+      domain: normalizedHost,
+      allowed: true,
+      status: proxyRes.statusCode,
+      durationMs: Date.now() - startTime,
+      service: serviceName,
+      reason: decision.reason,
+    });
+  });
 
   proxyReq.on("error", (err) => {
     if (!res.headersSent) {
@@ -270,11 +409,11 @@ function handleProxyEndpoint(
   req.pipe(proxyReq);
 }
 
-function handleHttpForward(
+async function handleHttpForward(
   options: ProxyServerOptions,
   req: IncomingMessage,
   res: ServerResponse,
-): void {
+): Promise<void> {
   const targetUrl = req.url ?? "";
   const parsed = parseProxyUrl(targetUrl);
 
@@ -302,30 +441,41 @@ function handleHttpForward(
     return;
   }
 
-  const headers = buildForwardHeaders(req, parsed.host);
-  const requestFn = parsed.protocol === "https:" ? httpsRequest : httpRequest;
-
-  const proxyReq = requestFn(
-    targetUrl,
-    {
-      method: req.method,
-      headers,
-    },
-    (proxyRes) => {
-      res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-      proxyRes.pipe(res);
-
-      emitAudit(options.auditSink, {
-        url: targetUrl,
-        method: req.method ?? "GET",
-        domain: normalizedHost,
-        allowed: true,
-        status: proxyRes.statusCode,
-        durationMs: Date.now() - startTime,
-        reason: decision.reason,
-      });
-    },
+  const resolved = await resolveAndValidateHost(
+    options.policy,
+    normalizedHost,
+    options.lookupHost,
   );
+  if (!resolved.ok) {
+    res.writeHead(resolved.status, { "Content-Type": "text/plain" });
+    res.end(`Blocked by egress policy: ${resolved.reason}`);
+    emitAudit(options.auditSink, {
+      url: targetUrl,
+      method: req.method ?? "GET",
+      domain: normalizedHost,
+      allowed: false,
+      durationMs: Date.now() - startTime,
+      reason: resolved.reason,
+    });
+    return;
+  }
+
+  const headers = buildForwardHeaders(req, parsed.host);
+
+  const proxyReq = sendPinnedRequest(parsed, resolved, normalizedHost, req.method, headers, (proxyRes) => {
+    res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+    proxyRes.pipe(res);
+
+    emitAudit(options.auditSink, {
+      url: targetUrl,
+      method: req.method ?? "GET",
+      domain: normalizedHost,
+      allowed: true,
+      status: proxyRes.statusCode,
+      durationMs: Date.now() - startTime,
+      reason: decision.reason,
+    });
+  });
 
   proxyReq.on("error", (err) => {
     if (!res.headersSent) {
@@ -353,12 +503,12 @@ export function createProxyServer(options: ProxyServerOptions): Server {
     }
 
     if (url.startsWith("/_proxy/")) {
-      handleProxyEndpoint(options, req, res);
+      void handleProxyEndpoint(options, req, res);
       return;
     }
 
     if (url.startsWith("http://") || url.startsWith("https://")) {
-      handleHttpForward(options, req, res);
+      void handleHttpForward(options, req, res);
       return;
     }
 
@@ -367,7 +517,7 @@ export function createProxyServer(options: ProxyServerOptions): Server {
   });
 
   server.on("connect", (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-    handleConnect(options, req, clientSocket, head);
+    void handleConnect(options, req, clientSocket, head);
   });
 
   return server;
