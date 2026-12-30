@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a defect or unexpected behavior in agent-egress-proxy
+labels: ["bug"]
+body:
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal config, request, or command that reproduces the issue
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What you expected to happen and what happened instead
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runtime and OS version
+      placeholder: "e.g. Node 22.14.0, Docker 28, Linux x86_64"
+    validations:
+      required: true
