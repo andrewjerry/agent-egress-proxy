@@ -8,7 +8,7 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "agent-egress-proxy": "./dist/cli.js"
+    "agent-egress-proxy": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -35,7 +35,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src examples",
     "test": "vitest run",
