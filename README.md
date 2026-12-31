@@ -1,7 +1,7 @@
 # agent-egress-proxy
 
 [![CI](https://github.com/andrewjerry/agent-egress-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewjerry/agent-egress-proxy/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/andrewjerry/agent-egress-proxy)](https://github.com/andrewjerry/agent-egress-proxy/releases)
+[![npm](https://img.shields.io/npm/v/agent-egress-proxy)](https://www.npmjs.com/package/agent-egress-proxy)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Node 22+](https://img.shields.io/badge/node-22%2B-339933.svg)](package.json)
 
@@ -59,6 +59,20 @@ Out of scope:
 - **SSRF defaults fail closed:** `allowLocalhost` and `allowPrivateNetworks` default to `false`. Private, link-local, unspecified, metadata, and non-canonical IPv4 forms are blocked even when `denyAll: false` or wildcards are present. Hostnames are lowercased, trailing dots stripped, and inputs containing `@`, whitespace, or control characters are rejected.
 - **Credential isolation:** Injected headers match exact normalized hostnames, never overwrite caller-supplied headers, and are not forwarded across `3xx` redirects because Node's `http.request`/`https.request` returns redirects straight to the caller.
 - **Sidecar netns hygiene:** `scripts/entrypoint.sh` defaults `PROXY_UID` to `10001` (matching the `Dockerfile`), validates that it is numeric, applies `REJECT` rules for `AGENT_USER` on both IPv4 and IPv6, allows UDP/TCP 53 DNS only for `PROXY_UID`, and exits non-zero if either `iptables` or `ip6tables` fails.
+
+## Companion Stack
+
+`agent-egress-proxy` is the network and credential plane of a 3-layer agent runtime stack:
+
+```mermaid
+flowchart LR
+  A["1. Policy Plane: agent-ward"] --> B["2. Egress Plane: agent-egress-proxy"]
+  B --> C["3. Runtime Verification: agent-sandbox-verify"]
+```
+
+- [`agent-ward`](https://github.com/andrewjerry/agent-ward) (`@ajerry/agent-ward`): Ed25519-signed capability policies, monotonic overrides, and `LoopGuard`.
+- [`agent-egress-proxy`](https://github.com/andrewjerry/agent-egress-proxy): UID-scoped IPv4/IPv6 `iptables`, DNS-pinned egress allowlists, and late-bound `/_proxy/` credential injection.
+- [`agent-sandbox-verify`](https://github.com/andrewjerry/agent-sandbox-verify): In-container runtime checks for filesystem confinement, env scrubbing, egress policy, and SARIF reporting.
 
 ## Status
 

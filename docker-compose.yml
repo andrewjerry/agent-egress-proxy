@@ -30,7 +30,9 @@ services:
       - no-new-privileges:true
 
   agent:
-    image: node:22-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
     network_mode: "service:egress-proxy"
     depends_on:
       egress-proxy:
@@ -43,6 +45,4 @@ services:
       HTTPS_PROXY: http://127.0.0.1:8443
     cap_add:
       - NET_ADMIN
-    volumes:
-      - ./scripts/entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
-    entrypoint: ["/bin/sh", "-c", "adduser -D -u 10002 agent && exec /usr/local/bin/entrypoint.sh node -e 'console.log(\"agent isolated behind egress-proxy\")'"]
+    command: ["node", "-e", "console.log('agent isolated behind egress-proxy')"]
