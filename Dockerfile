@@ -13,6 +13,7 @@ LABEL org.opencontainers.image.source="https://github.com/andrewjerry/agent-egre
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="UID-scoped iptables network isolation and late-bound credential-injecting egress proxy for containerized AI agents."
 WORKDIR /app
+RUN apk upgrade --no-cache
 ENV NODE_ENV=production
 
 COPY package.json package-lock.json ./
