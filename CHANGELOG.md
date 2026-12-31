@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/andrewjerry/agent-egress-proxy/compare/v0.1.2...v0.1.3) (2026-12-31)
+
+
+### Bug Fixes
+
+* **docker:** strip unused package managers from runtime image ([be94621](https://github.com/andrewjerry/agent-egress-proxy/commit/be946211fd44df0755169ceea2693748c463e25e))
+* **docker:** upgrade runtime OS packages and scan only-fixed CVEs ([0154853](https://github.com/andrewjerry/agent-egress-proxy/commit/0154853d781d69a81b56b191e94e7a6d4782057d))
+
 ## [0.1.2](https://github.com/andrewjerry/agent-egress-proxy/compare/v0.1.1...v0.1.2) (2026-12-31)
 
 
