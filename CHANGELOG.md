@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/andrewjerry/agent-egress-proxy/compare/v0.1.1...v0.1.2) (2026-12-31)
+
+
+### Features
+
+* **docker:** pin base image digests, add OCI labels, and publish signed GHCR image ([8cf01b5](https://github.com/andrewjerry/agent-egress-proxy/commit/8cf01b540c0f2b981e6258494c3c3d1e218bf22b))
+
 ## [0.1.1](https://github.com/andrewjerry/agent-egress-proxy/compare/v0.1.0...v0.1.1) (2026-12-31)
 
 
